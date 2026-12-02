@@ -9,9 +9,9 @@ from datetime import datetime, timedelta
 from playwright.async_api import async_playwright, Frame
 
 # ─── FILL THIS IN ─────────────────────────────────────────────────────────────
-# These now securely read from your Railway Variables
+# These securely read from your Railway Variables
 BOT_TOKEN = os.getenv("DISCORD_TOKEN")
-OWNER_ID = int(os.getenv("OWNER_ID", 1213584764158615674)) # Fallback to your ID if Railway fails
+OWNER_ID = int(os.getenv("OWNER_ID", 1213584764158615674)) # Fallback to your ID
 # ──────────────────────────────────────────────────────────────────────────────
 
 KEY_FILE = "keys.txt"
@@ -242,6 +242,9 @@ async def on_ready():
 
 @bot.tree.command(name="panel", description="Spawn the complaint panel")
 async def panel(interaction: discord.Interaction):
+    # Acknowledge immediately to prevent the "Application did not respond" error
+    await interaction.response.defer()
+    
     embed = discord.Embed(
         title="🍔 McDonald's UK — Complaint Tool",
         description=(
@@ -254,9 +257,10 @@ async def panel(interaction: discord.Interaction):
         color=discord.Color.dark_gold()
     )
     
-    await interaction.response.send_message(embed=embed, view=PanelView())
+    # Send the panel
+    await interaction.followup.send(embed=embed, view=PanelView())
 
-# Make sure to pass the token safely
+# Start the bot
 if not BOT_TOKEN:
     print("❌ ERROR: DISCORD_TOKEN is not set in Railway Variables!")
 else:
