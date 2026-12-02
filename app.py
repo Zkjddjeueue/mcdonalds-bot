@@ -1,5 +1,8 @@
-# Python 3.11+ | app.py | full file — selector-blind chat flow
+# Python 3.11+ | app.py | discord.py 2.x | playwright async
+# Runtime: Railway — env vars: DISCORD_TOKEN, OWNER_ID
 
+import subprocess
+import sys
 import asyncio
 import random
 import os
@@ -9,6 +12,26 @@ from datetime import datetime, timedelta
 import discord
 from discord.ext import commands
 from playwright.async_api import async_playwright, Frame
+
+# ─── RUNTIME CHROMIUM INSTALL ─────────────────────────────────────────────────
+# Railway doesn't honour playwright install in Dockerfile — do it here instead.
+def ensure_chromium():
+    try:
+        import playwright.async_api  # noqa: already imported above
+        browser_path = os.path.expanduser("~/.cache/ms-playwright")
+        if not os.path.exists(browser_path) or not any(
+            "chromium" in d for d in os.listdir(browser_path)
+        ) if os.path.exists(browser_path) else True:
+            raise FileNotFoundError
+    except Exception:
+        print("[startup] Chromium not found — installing...")
+        subprocess.run(
+            [sys.executable, "-m", "playwright", "install", "chromium"],
+            check=True
+        )
+        print("[startup] Chromium ready.")
+
+ensure_chromium()
 
 # ─── CONFIG ───────────────────────────────────────────────────────────────────
 BOT_TOKEN = os.getenv("DISCORD_TOKEN")
@@ -39,6 +62,7 @@ COMPLAINTS = [
 LONDON_POSTCODES = [
     "E1 6RF", "SW1A 1AA", "EC1A 1BB", "W1A 0AX", "SE1 7PB",
     "N1 9GU", "NW1 4NP", "W2 1JB", "SE5 8QJ", "E14 5AB",
+    "EC2A 4BX", "W8 4PT", "NW3 2RR", "SW7 2AZ", "E3 3ND",
 ]
 
 FAKE_NAMES = [
@@ -102,7 +126,6 @@ async def get_chat_frame(page):
     return None
 
 async def dump_frame_text(frame: Frame):
-    """Print all visible button/text content in the frame for diagnosis."""
     try:
         buttons = await frame.locator("button, [role='button'], [role='option']").all()
         texts = []
@@ -111,7 +134,6 @@ async def dump_frame_text(frame: Frame):
             if t:
                 texts.append(t)
         print(f"[frame buttons] {texts}")
-
         all_text = await frame.locator("*").all_inner_texts()
         flat = [t.strip() for t in all_text if t.strip()][:40]
         print(f"[frame text] {flat}")
@@ -119,10 +141,6 @@ async def dump_frame_text(frame: Frame):
         print(f"[dump error] {e}")
 
 async def click_any(frame: Frame, *candidates: str, timeout: int = 15000):
-    """
-    Try each candidate text in order, click the first that exists.
-    Falls back to partial match via CSS contains.
-    """
     for text in candidates:
         try:
             loc = frame.locator(f"text={text}")
@@ -133,7 +151,6 @@ async def click_any(frame: Frame, *candidates: str, timeout: int = 15000):
             return text
         except Exception:
             continue
-    # Last resort: dump what's there so bench can see
     await dump_frame_text(frame)
     raise Exception(f"None of {candidates} found in frame")
 
@@ -209,13 +226,16 @@ async def run_complaint(email: str) -> str:
                 await asyncio.sleep(2)
 
             if not chat:
+                try:
+                    snippet = await page.content()
+                    print("[page html snippet]", snippet[:2000])
+                except Exception:
+                    pass
                 await browser.close()
                 return "❌ Chat frame not found — check Railway logs."
 
-            # Dump what's in the frame before touching anything
             await dump_frame_text(chat)
 
-            # Step through the flow with fallback candidates per step
             await click_any(chat,
                 "My Order", "Order", "I have a complaint about my order",
                 "Food & Drink", "Food", "Complaint"
