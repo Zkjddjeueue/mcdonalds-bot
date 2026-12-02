@@ -1,5 +1,4 @@
-# Python 3.11+ | app.py | discord.py 2.x | playwright async
-# Runtime: Railway — env vars: DISCORD_TOKEN, OWNER_ID
+# Python 3.11+ | app.py | full file — selector-blind chat flow
 
 import asyncio
 import random
@@ -40,7 +39,6 @@ COMPLAINTS = [
 LONDON_POSTCODES = [
     "E1 6RF", "SW1A 1AA", "EC1A 1BB", "W1A 0AX", "SE1 7PB",
     "N1 9GU", "NW1 4NP", "W2 1JB", "SE5 8QJ", "E14 5AB",
-    "EC2A 4BX", "W8 4PT", "NW3 2RR", "SW7 2AZ", "E3 3ND",
 ]
 
 FAKE_NAMES = [
@@ -94,8 +92,6 @@ async def get_chat_frame(page):
         print(f"  {frame.url}")
         if any(k in frame.url.lower() for k in keywords):
             return frame
-
-    # Fallback: first non-blank non-main frame
     frames = [
         f for f in page.frames
         if f.url not in ("", "about:blank") and f != page.main_frame
@@ -103,13 +99,43 @@ async def get_chat_frame(page):
     if frames:
         print(f"[fallback frame] {frames[0].url}")
         return frames[0]
-
     return None
 
-async def click_text(frame: Frame, text: str, timeout: int = 15000):
-    await frame.wait_for_selector(f"text={text}", timeout=timeout)
-    await frame.locator(f"text={text}").first.click()
-    await asyncio.sleep(1.2)
+async def dump_frame_text(frame: Frame):
+    """Print all visible button/text content in the frame for diagnosis."""
+    try:
+        buttons = await frame.locator("button, [role='button'], [role='option']").all()
+        texts = []
+        for b in buttons:
+            t = (await b.inner_text()).strip()
+            if t:
+                texts.append(t)
+        print(f"[frame buttons] {texts}")
+
+        all_text = await frame.locator("*").all_inner_texts()
+        flat = [t.strip() for t in all_text if t.strip()][:40]
+        print(f"[frame text] {flat}")
+    except Exception as e:
+        print(f"[dump error] {e}")
+
+async def click_any(frame: Frame, *candidates: str, timeout: int = 15000):
+    """
+    Try each candidate text in order, click the first that exists.
+    Falls back to partial match via CSS contains.
+    """
+    for text in candidates:
+        try:
+            loc = frame.locator(f"text={text}")
+            await loc.first.wait_for(state="visible", timeout=3000)
+            await loc.first.click()
+            await asyncio.sleep(1.2)
+            print(f"[clicked] '{text}'")
+            return text
+        except Exception:
+            continue
+    # Last resort: dump what's there so bench can see
+    await dump_frame_text(frame)
+    raise Exception(f"None of {candidates} found in frame")
 
 async def type_input(frame: Frame, value: str, timeout: int = 10000):
     await frame.wait_for_selector("textarea, input[type='text']", timeout=timeout)
@@ -121,7 +147,7 @@ async def type_input(frame: Frame, value: str, timeout: int = 10000):
     await asyncio.sleep(1.2)
 
 async def select_yesterday(frame: Frame):
-    await click_text(frame, "Select")
+    await click_any(frame, "Select", "Choose date", "Pick a date", "Date")
     await asyncio.sleep(1)
     yesterday = datetime.now() - timedelta(days=1)
     try:
@@ -130,7 +156,7 @@ async def select_yesterday(frame: Frame):
         await asyncio.sleep(0.5)
         for label in ["OK", "Confirm", "Done", "Apply"]:
             try:
-                await click_text(frame, label, timeout=3000)
+                await click_any(frame, label, timeout=3000)
                 break
             except Exception:
                 continue
@@ -183,19 +209,24 @@ async def run_complaint(email: str) -> str:
                 await asyncio.sleep(2)
 
             if not chat:
-                try:
-                    snippet = await page.content()
-                    print("[page html snippet]", snippet[:2000])
-                except Exception:
-                    pass
                 await browser.close()
-                return "❌ Chat frame not found — check Railway logs for `[frames]` output and send to bench."
+                return "❌ Chat frame not found — check Railway logs."
 
-            await click_text(chat, "My Order")
-            await click_text(chat, "Yes")
+            # Dump what's in the frame before touching anything
+            await dump_frame_text(chat)
+
+            # Step through the flow with fallback candidates per step
+            await click_any(chat,
+                "My Order", "Order", "I have a complaint about my order",
+                "Food & Drink", "Food", "Complaint"
+            )
+            await click_any(chat, "Yes", "I have a receipt", "Receipt")
             await type_input(chat, complaint)
-            await click_text(chat, "Don't have")
-            await click_text(chat, "No")
+            await click_any(chat,
+                "Don't have", "I don't have one", "No receipt",
+                "Don't have receipt", "Skip"
+            )
+            await click_any(chat, "No", "No order number", "I don't have it")
             await type_input(chat, location)
 
             await asyncio.sleep(2)
@@ -205,8 +236,10 @@ async def run_complaint(email: str) -> str:
             except Exception:
                 pass
 
-            await click_text(chat, "Instore")
-            await click_text(chat, "Front Counter")
+            await click_any(chat, "Instore", "In store", "In-store", "Restaurant")
+            await click_any(chat,
+                "Front Counter", "Counter", "Till", "Walk in", "Walk-in"
+            )
             await type_input(chat, price)
             await select_yesterday(chat)
             await type_input(chat, name)
