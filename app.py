@@ -243,7 +243,7 @@ async def on_ready():
 
 @bot.tree.command(name="panel", description="Spawn the complaint panel")
 async def panel(interaction: discord.Interaction):
-    # Acknowledge immediately to prevent the "Application did not respond" error
+    # 1. Acknowledge immediately (this stops the 3-second timeout)
     await interaction.response.defer()
     
     embed = discord.Embed(
@@ -258,7 +258,7 @@ async def panel(interaction: discord.Interaction):
         color=discord.Color.dark_gold()
     )
     
-    # Send the panel
+    # 2. Send the panel using followup
     await interaction.followup.send(embed=embed, view=PanelView())
 
 # Start the bot
