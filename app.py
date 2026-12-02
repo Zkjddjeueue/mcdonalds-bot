@@ -1,6 +1,5 @@
-# Python 3.11+ | bot.py | discord.py 2.x | playwright async
-# Runtime: Railway (or any Linux host with Chromium + playwright installed)
-# Env vars: DISCORD_TOKEN, OWNER_ID
+# Python 3.11+ | app.py | discord.py 2.x | playwright async
+# Runtime: Railway — env vars: DISCORD_TOKEN, OWNER_ID
 
 import asyncio
 import random
@@ -20,10 +19,13 @@ URL       = (
     "https://customerservices.mcdonalds.co.uk/hc/en-gb"
     "/articles/360019681978-Customer-Services"
 )
+UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) "
+    "Chrome/125.0.0.0 Safari/537.36"
+)
 # ──────────────────────────────────────────────────────────────────────────────
 
-# Users who redeemed a valid key this process lifetime.
-# Railway wipes on redeploy — back with a file if that matters.
 AUTHED_USERS: set[int] = set()
 
 COMPLAINTS = [
@@ -52,12 +54,6 @@ ORDER_PRICES = [
     "£8.99", "£9.45", "£2.99", "£11.49", "£6.20",
 ]
 
-UA = (
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-    "AppleWebKit/537.36 (KHTML, like Gecko) "
-    "Chrome/125.0.0.0 Safari/537.36"
-)
-
 
 # ─── KEY STORE ────────────────────────────────────────────────────────────────
 
@@ -81,7 +77,6 @@ def remove_key(key: str) -> bool:
     return True
 
 def gen_key() -> str:
-    """Format: XXXX-XXXX-XXXXX"""
     h = uuid.uuid4().hex.upper()
     return f"{h[0:4]}-{h[4:8]}-{h[8:13]}"
 
@@ -89,10 +84,26 @@ def gen_key() -> str:
 # ─── PLAYWRIGHT HELPERS ───────────────────────────────────────────────────────
 
 async def get_chat_frame(page):
-    keywords = ["zendesk", "zopim", "chat", "widget", "livechat"]
+    keywords = [
+        "zendesk", "zopim", "chat", "widget", "livechat",
+        "ekr.zdassets", "static.zdassets", "v2.zopim",
+        "mcdonalds", "freshchat", "intercom", "tawk",
+    ]
+    print("[frames]")
     for frame in page.frames:
+        print(f"  {frame.url}")
         if any(k in frame.url.lower() for k in keywords):
             return frame
+
+    # Fallback: first non-blank non-main frame
+    frames = [
+        f for f in page.frames
+        if f.url not in ("", "about:blank") and f != page.main_frame
+    ]
+    if frames:
+        print(f"[fallback frame] {frames[0].url}")
+        return frames[0]
+
     return None
 
 async def click_text(frame: Frame, text: str, timeout: int = 15000):
@@ -148,30 +159,37 @@ async def run_complaint(email: str) -> str:
             context = await browser.new_context(user_agent=UA)
             page    = await context.new_page()
 
-            # domcontentloaded is fast and stable — networkidle never resolves
-            # on this page because analytics scripts ping indefinitely.
             await page.goto(URL, wait_until="domcontentloaded", timeout=60000)
-            await asyncio.sleep(4)  # let Zendesk/Zopim widget bootstrap
+            await asyncio.sleep(5)
 
             try:
-                await page.evaluate(
-                    "() => { if(window.$zopim) window.$zopim.livechat.window.show(); }"
-                )
+                await page.evaluate("""() => {
+                    if (window.$zopim) window.$zopim.livechat.window.show();
+                    if (window.zE) {
+                        try { zE('webWidget', 'open'); } catch(e) {}
+                        try { zE('messenger', 'open'); } catch(e) {}
+                    }
+                }""")
             except Exception:
                 pass
-            await asyncio.sleep(2)
+            await asyncio.sleep(3)
 
-            # Retry chat frame — widget iframe injects async
             chat = None
-            for _ in range(8):
+            for attempt in range(10):
                 chat = await get_chat_frame(page)
                 if chat:
+                    print(f"[chat found] attempt {attempt + 1}: {chat.url}")
                     break
                 await asyncio.sleep(2)
 
             if not chat:
+                try:
+                    snippet = await page.content()
+                    print("[page html snippet]", snippet[:2000])
+                except Exception:
+                    pass
                 await browser.close()
-                return "❌ Chat frame not found — McDonald's widget may have changed."
+                return "❌ Chat frame not found — check Railway logs for `[frames]` output and send to bench."
 
             await click_text(chat, "My Order")
             await click_text(chat, "Yes")
@@ -252,9 +270,7 @@ class EmailModal(discord.ui.Modal, title="McDonald's Complaint"):
         result = await run_complaint(self.email.value)
         await interaction.followup.send(result, ephemeral=True)
         try:
-            await interaction.user.send(
-                f"McDonald's complaint receipt:\n{result}"
-            )
+            await interaction.user.send(f"McDonald's complaint receipt:\n{result}")
         except discord.Forbidden:
             await interaction.followup.send(
                 "⚠️ DMs closed — enable DMs from server members to receive your receipt.",
@@ -294,7 +310,7 @@ class PanelView(discord.ui.View):
         )
 
 
-# ─── BOT SETUP ────────────────────────────────────────────────────────────────
+# ─── BOT ──────────────────────────────────────────────────────────────────────
 
 intents = discord.Intents.default()
 bot = commands.Bot(command_prefix="!", intents=intents)
