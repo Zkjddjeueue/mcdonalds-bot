@@ -9,9 +9,8 @@ from datetime import datetime, timedelta
 from playwright.async_api import async_playwright, Frame
 
 # ─── FILL THIS IN ─────────────────────────────────────────────────────────────
-# These securely read from your Railway Variables
 BOT_TOKEN = os.getenv("DISCORD_TOKEN")
-OWNER_ID = int(os.getenv("OWNER_ID", 1213584764158615674)) # Fallback to your ID
+OWNER_ID = int(os.getenv("OWNER_ID", 1213584764158615674))
 # ──────────────────────────────────────────────────────────────────────────────
 
 KEY_FILE = "keys.txt"
@@ -37,7 +36,6 @@ FAKE_NAMES = [
 
 ORDER_PRICES = ["£3.49", "£4.99", "£5.50", "£6.75", "£7.20", "£8.99", "£9.45", "£2.99"]
 
-# ─── KEY DATABASE ─────────────────────────────────────────────────────────────
 def load_keys():
     if not os.path.exists(KEY_FILE):
         return []
@@ -57,7 +55,6 @@ def remove_key(key):
         return True
     return False
 
-# ─── PLAYWRIGHT AUTOMATION HELPERS ────────────────────────────────────────────
 async def get_chat_frame(page):
     keywords = ["zendesk", "zopim", "chat", "widget", "livechat"]
     for frame in page.frames:
@@ -116,7 +113,7 @@ async def run_complaint(email: str) -> str:
             context = await browser.new_context()
             page    = await context.new_page()
 
-            # FIXED: Changed wait_until to domcontentloaded and increased timeout
+            # THIS IS THE FIX
             await page.goto(URL, wait_until="domcontentloaded", timeout=60000)
             await asyncio.sleep(3)
 
@@ -167,8 +164,6 @@ async def run_complaint(email: str) -> str:
         )
     except Exception as e:
         return f"❌ Run failed: `{e}`"
-
-# ─── DISCORD UI (MODALS & BUTTONS) ────────────────────────────────────────────
 
 class KeyModal(discord.ui.Modal, title='Redeem Key'):
     key_input = discord.ui.TextInput(
@@ -232,7 +227,6 @@ class PanelView(discord.ui.View):
         save_key(new_key)
         await interaction.response.send_message(f"✅ **New Key Generated:**\n`{new_key}`\n\nGive this to your client. It can only be used once.", ephemeral=True)
 
-# ─── BOT SETUP ────────────────────────────────────────────────────────────────
 intents = discord.Intents.default()
 bot = commands.Bot(command_prefix="!", intents=intents)
 
@@ -243,7 +237,6 @@ async def on_ready():
 
 @bot.tree.command(name="panel", description="Spawn the complaint panel")
 async def panel(interaction: discord.Interaction):
-    # 1. Acknowledge immediately (this stops the 3-second timeout)
     await interaction.response.defer()
     
     embed = discord.Embed(
@@ -258,10 +251,8 @@ async def panel(interaction: discord.Interaction):
         color=discord.Color.dark_gold()
     )
     
-    # 2. Send the panel using followup
     await interaction.followup.send(embed=embed, view=PanelView())
 
-# Start the bot
 if not BOT_TOKEN:
     print("❌ ERROR: DISCORD_TOKEN is not set in Railway Variables!")
 else:
