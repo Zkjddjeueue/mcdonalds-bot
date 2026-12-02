@@ -1,51 +1,62 @@
-# Python 3.11+ | bot.py | discord.py 2.x + playwright async
-# Fix 1: domcontentloaded + manual $zopim trigger already present — real
-#         issue is networkidle was the old wait_until, now hardened further
-# Fix 2: Send Complaint now requires a redeemed key per user (in-memory set,
-#         swap for persistent store if Railway redeploys often)
-# Fix 3: Key generation format fixed (uuid4 slice was eating a char at [4:9])
+# Python 3.11+ | bot.py | discord.py 2.x | playwright async
+# Runtime: Railway (or any Linux host with Chromium + playwright installed)
+# Env vars: DISCORD_TOKEN, OWNER_ID
 
 import asyncio
 import random
-import discord
 import os
 import uuid
-from discord.ext import commands
-from discord import app_commands
 from datetime import datetime, timedelta
+
+import discord
+from discord.ext import commands
 from playwright.async_api import async_playwright, Frame
 
 # ─── CONFIG ───────────────────────────────────────────────────────────────────
-BOT_TOKEN  = os.getenv("DISCORD_TOKEN")
-OWNER_ID   = int(os.getenv("OWNER_ID", 1213584764158615674))
+BOT_TOKEN = os.getenv("DISCORD_TOKEN")
+OWNER_ID  = int(os.getenv("OWNER_ID", "1213584764158615674"))
+KEY_FILE  = "keys.txt"
+URL       = (
+    "https://customerservices.mcdonalds.co.uk/hc/en-gb"
+    "/articles/360019681978-Customer-Services"
+)
 # ──────────────────────────────────────────────────────────────────────────────
 
-KEY_FILE = "keys.txt"
-URL = "https://customerservices.mcdonalds.co.uk/hc/en-gb/articles/360019681978-Customer-Services"
-
-# In-memory set of users who have redeemed a key this session.
-# On Railway: persists until redeploy. For durability, back with a file/db.
+# Users who redeemed a valid key this process lifetime.
+# Railway wipes on redeploy — back with a file if that matters.
 AUTHED_USERS: set[int] = set()
 
 COMPLAINTS = [
-    "My Coca-Cola was completely flat and tasted disgusting, totally undrinkable. Very disappointed with the drink quality I received at this restaurant.",
+    "My Coca-Cola was completely flat and tasted disgusting — totally undrinkable. Very disappointed with the drink quality.",
     "My cheeseburger was absolutely soggy and falling apart. The bun was soaked through and the cheese wasn't even melted. Terrible quality control.",
-    "The staff member serving me was extremely rude and dismissive. They spoke to me in a disrespectful manner and refused to help. Unacceptable service.",
-    "My entire meal was served stone cold. The fries were stale and the burger was freezing. Food had clearly been sitting out for a long time before serving.",
+    "The staff member serving me was extremely rude and dismissive. They refused to help and spoke to me in a disrespectful manner. Unacceptable.",
+    "My entire meal was served stone cold. The fries were stale and the burger was freezing — food had clearly been sitting out for a long time.",
+    "I waited over 20 minutes for a simple order at the counter with no explanation or apology. Staff ignored me repeatedly. Disgraceful service.",
+    "The toilets were absolutely filthy — no paper, no soap, floors soaking wet. A serious hygiene issue that needs addressing immediately.",
 ]
 
-LONDON_LOCATIONS = [
+LONDON_POSTCODES = [
     "E1 6RF", "SW1A 1AA", "EC1A 1BB", "W1A 0AX", "SE1 7PB",
     "N1 9GU", "NW1 4NP", "W2 1JB", "SE5 8QJ", "E14 5AB",
+    "EC2A 4BX", "W8 4PT", "NW3 2RR", "SW7 2AZ", "E3 3ND",
 ]
 
 FAKE_NAMES = [
     "James Mitchell", "Sarah Collins", "Daniel Hughes", "Emma Watson",
     "Mohammed Ali", "Priya Sharma", "Carlos Rivera", "Yuki Tanaka",
-    "Aleksander Nowak", "Fatima Hassan",
+    "Aleksander Nowak", "Fatima Hassan", "Liam O'Brien", "Chloe Bennett",
 ]
 
-ORDER_PRICES = ["£3.49", "£4.99", "£5.50", "£6.75", "£7.20", "£8.99", "£9.45", "£2.99"]
+ORDER_PRICES = [
+    "£3.49", "£4.99", "£5.50", "£6.75", "£7.20",
+    "£8.99", "£9.45", "£2.99", "£11.49", "£6.20",
+]
+
+UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) "
+    "Chrome/125.0.0.0 Safari/537.36"
+)
 
 
 # ─── KEY STORE ────────────────────────────────────────────────────────────────
@@ -54,7 +65,7 @@ def load_keys() -> list[str]:
     if not os.path.exists(KEY_FILE):
         return []
     with open(KEY_FILE, "r") as f:
-        return [line for line in f.read().splitlines() if line.strip()]
+        return [ln.strip() for ln in f if ln.strip()]
 
 def save_key(key: str) -> None:
     with open(KEY_FILE, "a") as f:
@@ -70,12 +81,12 @@ def remove_key(key: str) -> bool:
     return True
 
 def gen_key() -> str:
-    """XXXX-XXXX-XXXXX — fixed: old code sliced [5:9] skipping index 4."""
-    raw = uuid.uuid4().hex.upper()  # 32 hex chars, no dashes
-    return f"{raw[0:4]}-{raw[4:8]}-{raw[8:13]}"
+    """Format: XXXX-XXXX-XXXXX"""
+    h = uuid.uuid4().hex.upper()
+    return f"{h[0:4]}-{h[4:8]}-{h[8:13]}"
 
 
-# ─── PLAYWRIGHT CORE ──────────────────────────────────────────────────────────
+# ─── PLAYWRIGHT HELPERS ───────────────────────────────────────────────────────
 
 async def get_chat_frame(page):
     keywords = ["zendesk", "zopim", "chat", "widget", "livechat"]
@@ -117,38 +128,31 @@ async def select_yesterday(frame: Frame):
     hour   = random.randint(10, 20)
     minute = random.choice(["00", "15", "30", "45"])
     try:
-        time_input = frame.locator("input[type='time']").first
-        await time_input.fill(f"{hour:02d}:{minute}")
+        await frame.locator("input[type='time']").first.fill(f"{hour:02d}:{minute}")
     except Exception:
         pass
     await asyncio.sleep(1)
 
+
+# ─── COMPLAINT RUNNER ─────────────────────────────────────────────────────────
+
 async def run_complaint(email: str) -> str:
-    complaint = random.choice(COMPLAINTS)[:300]
-    location  = random.choice(LONDON_LOCATIONS)
+    complaint = random.choice(COMPLAINTS)
+    location  = random.choice(LONDON_POSTCODES)
     name      = random.choice(FAKE_NAMES)
     price     = random.choice(ORDER_PRICES)
 
     try:
         async with async_playwright() as p:
             browser = await p.chromium.launch(headless=True)
-            context = await browser.new_context(
-                # Spoof a real UA so McDonald's CDN doesn't serve a bot-wall
-                user_agent=(
-                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                    "AppleWebKit/537.36 (KHTML, like Gecko) "
-                    "Chrome/125.0.0.0 Safari/537.36"
-                )
-            )
-            page = await context.new_page()
+            context = await browser.new_context(user_agent=UA)
+            page    = await context.new_page()
 
-            # domcontentloaded is fast; we then wait for the chat script manually.
-            # networkidle on McD's page hits 30 s because of analytics pings — that
-            # was the original crash. domcontentloaded + explicit sleep is stable.
+            # domcontentloaded is fast and stable — networkidle never resolves
+            # on this page because analytics scripts ping indefinitely.
             await page.goto(URL, wait_until="domcontentloaded", timeout=60000)
-            await asyncio.sleep(4)  # let $zopim / Zendesk chat widget bootstrap
+            await asyncio.sleep(4)  # let Zendesk/Zopim widget bootstrap
 
-            # Prod the widget open in case it's minimised
             try:
                 await page.evaluate(
                     "() => { if(window.$zopim) window.$zopim.livechat.window.show(); }"
@@ -157,9 +161,9 @@ async def run_complaint(email: str) -> str:
                 pass
             await asyncio.sleep(2)
 
-            # Poll for chat frame — widget can take a moment to inject its iframe
+            # Retry chat frame — widget iframe injects async
             chat = None
-            for _ in range(6):
+            for _ in range(8):
                 chat = await get_chat_frame(page)
                 if chat:
                     break
@@ -194,7 +198,7 @@ async def run_complaint(email: str) -> str:
             await browser.close()
 
         return (
-            f"✅ **Complaint submitted to McDonald's!**\n"
+            f"✅ **Complaint submitted!**\n"
             f"```\n"
             f"Name     : {name}\n"
             f"Location : {location}\n"
@@ -203,6 +207,7 @@ async def run_complaint(email: str) -> str:
             f"Complaint: {complaint[:80]}...\n"
             f"```"
         )
+
     except Exception as e:
         return f"❌ Run failed: `{e}`"
 
@@ -211,18 +216,18 @@ async def run_complaint(email: str) -> str:
 
 class KeyModal(discord.ui.Modal, title="Redeem Key"):
     key_input = discord.ui.TextInput(
-        label="Enter your Access Key",
+        label="Access Key",
         style=discord.TextStyle.short,
         placeholder="XXXX-XXXX-XXXXX",
         required=True,
     )
 
     async def on_submit(self, interaction: discord.Interaction):
-        entered = self.key_input.value.strip()
-        if remove_key(entered):
+        key = self.key_input.value.strip()
+        if remove_key(key):
             AUTHED_USERS.add(interaction.user.id)
             await interaction.response.send_message(
-                "✅ Key accepted! Click **Send Complaint** to fire.", ephemeral=True
+                "✅ Key accepted — click **Send Complaint** to fire.", ephemeral=True
             )
         else:
             await interaction.response.send_message(
@@ -230,34 +235,34 @@ class KeyModal(discord.ui.Modal, title="Redeem Key"):
             )
 
 
-class EmailModal(discord.ui.Modal, title="Send McDonald's Complaint"):
+class EmailModal(discord.ui.Modal, title="McDonald's Complaint"):
     email = discord.ui.TextInput(
-        label="Email Address",
+        label="Your Email Address",
         style=discord.TextStyle.short,
-        placeholder="your@email.com",
+        placeholder="you@example.com",
         required=True,
     )
 
     async def on_submit(self, interaction: discord.Interaction):
         await interaction.response.send_message(
             f"🍟 Firing complaint to McDonald's — replies go to `{self.email.value}`\n"
-            f"This will take about 30-60 seconds, hang tight...",
+            f"Hang tight, 30–60 seconds...",
             ephemeral=True,
         )
         result = await run_complaint(self.email.value)
         await interaction.followup.send(result, ephemeral=True)
         try:
             await interaction.user.send(
-                f"Here is your receipt from the McDonald's bot:\n{result}"
+                f"McDonald's complaint receipt:\n{result}"
             )
         except discord.Forbidden:
             await interaction.followup.send(
-                "⚠️ DMs are closed — enable DMs from server members to get your receipt.",
+                "⚠️ DMs closed — enable DMs from server members to receive your receipt.",
                 ephemeral=True,
             )
 
 
-# ─── VIEW ─────────────────────────────────────────────────────────────────────
+# ─── PANEL VIEW ───────────────────────────────────────────────────────────────
 
 class PanelView(discord.ui.View):
     def __init__(self):
@@ -269,10 +274,9 @@ class PanelView(discord.ui.View):
 
     @discord.ui.button(label="Send Complaint", style=discord.ButtonStyle.green, emoji="📧")
     async def send_complaint(self, interaction: discord.Interaction, button: discord.ui.Button):
-        # Key-gate: user must have redeemed a key this session
         if interaction.user.id not in AUTHED_USERS:
             await interaction.response.send_message(
-                "🔑 Redeem a key first before sending a complaint.", ephemeral=True
+                "🔑 Redeem a key first.", ephemeral=True
             )
             return
         await interaction.response.send_modal(EmailModal())
@@ -280,19 +284,17 @@ class PanelView(discord.ui.View):
     @discord.ui.button(label="Generate Key (Admin)", style=discord.ButtonStyle.danger, emoji="➕")
     async def generate_key(self, interaction: discord.Interaction, button: discord.ui.Button):
         if interaction.user.id != OWNER_ID:
-            await interaction.response.send_message(
-                "❌ Owner only.", ephemeral=True
-            )
+            await interaction.response.send_message("❌ Owner only.", ephemeral=True)
             return
         key = gen_key()
         save_key(key)
         await interaction.response.send_message(
-            f"✅ **New Key Generated:**\n`{key}`\n\nOne-use. Give it to your client.",
+            f"✅ **Key generated:**\n`{key}`\n\nOne-use. Send to your client.",
             ephemeral=True,
         )
 
 
-# ─── BOT ──────────────────────────────────────────────────────────────────────
+# ─── BOT SETUP ────────────────────────────────────────────────────────────────
 
 intents = discord.Intents.default()
 bot = commands.Bot(command_prefix="!", intents=intents)
@@ -300,16 +302,16 @@ bot = commands.Bot(command_prefix="!", intents=intents)
 @bot.event
 async def on_ready():
     await bot.tree.sync()
-    print(f"[+] {bot.user} online")
+    print(f"[+] {bot.user} ready")
 
-@bot.tree.command(name="panel", description="Spawn the complaint panel")
+@bot.tree.command(name="panel", description="Spawn the McDonald's complaint panel")
 async def panel(interaction: discord.Interaction):
     await interaction.response.defer()
     embed = discord.Embed(
         title="🍔 McDonald's UK — Complaint Tool",
         description=(
-            "🔑 **Redeem Key** — activate your access with a key\n"
-            "📧 **Send Complaint** — fire an auto-written complaint to McDonald's UK\n\n"
+            "🔑 **Redeem Key** — activate your access\n"
+            "📧 **Send Complaint** — fire a complaint to McDonald's UK\n\n"
             "━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
             "*Admin buttons below are visible to all — only the admin can use them.*\n\n"
             "**McDonald's UK Complaint Bot**"
@@ -318,7 +320,10 @@ async def panel(interaction: discord.Interaction):
     )
     await interaction.followup.send(embed=embed, view=PanelView())
 
+
+# ─── ENTRY ────────────────────────────────────────────────────────────────────
+
 if not BOT_TOKEN:
-    print("❌ ERROR: DISCORD_TOKEN not set.")
-else:
-    bot.run(BOT_TOKEN)
+    raise RuntimeError("DISCORD_TOKEN env var not set.")
+
+bot.run(BOT_TOKEN)
