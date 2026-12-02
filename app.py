@@ -9,8 +9,9 @@ from datetime import datetime, timedelta
 from playwright.async_api import async_playwright, Frame
 
 # ─── FILL THIS IN ─────────────────────────────────────────────────────────────
-BOT_TOKEN = "YOUR_TOKEN_HERE"   # <--- PUT YOUR BOT TOKEN HERE
-OWNER_ID = 1213584764158615674       # <--- PUT YOUR DISCORD USER ID HERE
+# These now securely read from your Railway Variables
+BOT_TOKEN = os.getenv("DISCORD_TOKEN")
+OWNER_ID = int(os.getenv("OWNER_ID", 1213584764158615674)) # Fallback to your ID if Railway fails
 # ──────────────────────────────────────────────────────────────────────────────
 
 KEY_FILE = "keys.txt"
@@ -111,7 +112,6 @@ async def run_complaint(email: str) -> str:
 
     try:
         async with async_playwright() as p:
-            # We use headless=True to run it invisibly in the background
             browser = await p.chromium.launch(headless=True)
             context = await browser.new_context()
             page    = await context.new_page()
@@ -196,16 +196,12 @@ class EmailModal(discord.ui.Modal, title='Send McDonald\'s Complaint'):
     )
 
     async def on_submit(self, interaction: discord.Interaction):
-        # 1. Tell them it's working
         await interaction.response.send_message(f"🍟 Firing complaint to McDonald's — replies go to `{self.email.value}`\nThis will take about 30-60 seconds, hang tight...", ephemeral=True)
         
-        # 2. Run the REAL Playwright logic
         result = await run_complaint(self.email.value)
         
-        # 3. Send result in the channel (hidden)
         await interaction.followup.send(result, ephemeral=True)
         
-        # 4. Send result to their DMs
         try:
             await interaction.user.send(f"Here is your receipt from the McDonald's bot:\n{result}")
         except discord.Forbidden:
@@ -260,4 +256,8 @@ async def panel(interaction: discord.Interaction):
     
     await interaction.response.send_message(embed=embed, view=PanelView())
 
-bot.run(BOT_TOKEN)
+# Make sure to pass the token safely
+if not BOT_TOKEN:
+    print("❌ ERROR: DISCORD_TOKEN is not set in Railway Variables!")
+else:
+    bot.run(BOT_TOKEN)
