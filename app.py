@@ -116,7 +116,8 @@ async def run_complaint(email: str) -> str:
             context = await browser.new_context()
             page    = await context.new_page()
 
-            await page.goto(URL, wait_until="networkidle")
+            # FIXED: Changed wait_until to domcontentloaded and increased timeout
+            await page.goto(URL, wait_until="domcontentloaded", timeout=60000)
             await asyncio.sleep(3)
 
             try:
