@@ -1,51 +1,31 @@
-# Python 3.11+ | app.py | discord.py 2.x | playwright async
+# Python 3.11+ | app.py | discord.py 2.x | requests
 # Runtime: Railway — env vars: DISCORD_TOKEN, OWNER_ID
 
-import subprocess
 import sys
 import asyncio
 import random
 import os
 import uuid
+import requests
 from datetime import datetime, timedelta
 
 import discord
 from discord.ext import commands
-from playwright.async_api import async_playwright, Frame
-
-# ─── RUNTIME CHROMIUM INSTALL ─────────────────────────────────────────────────
-# Railway doesn't honour playwright install in Dockerfile — do it here instead.
-def ensure_chromium():
-    try:
-        import playwright.async_api  # noqa: already imported above
-        browser_path = os.path.expanduser("~/.cache/ms-playwright")
-        if not os.path.exists(browser_path) or not any(
-            "chromium" in d for d in os.listdir(browser_path)
-        ) if os.path.exists(browser_path) else True:
-            raise FileNotFoundError
-    except Exception:
-        print("[startup] Chromium not found — installing...")
-        subprocess.run(
-            [sys.executable, "-m", "playwright", "install", "chromium"],
-            check=True
-        )
-        print("[startup] Chromium ready.")
-
-ensure_chromium()
 
 # ─── CONFIG ───────────────────────────────────────────────────────────────────
 BOT_TOKEN = os.getenv("DISCORD_TOKEN")
 OWNER_ID  = int(os.getenv("OWNER_ID", "1213584764158615674"))
 KEY_FILE  = "keys.txt"
-URL       = (
-    "https://customerservices.mcdonalds.co.uk/hc/en-gb"
-    "/articles/360019681978-Customer-Services"
-)
+
 UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
     "AppleWebKit/537.36 (KHTML, like Gecko) "
     "Chrome/125.0.0.0 Safari/537.36"
 )
+
+ZENDESK_SUBDOMAIN = "customerservices-mcdonalds"  # FILL: verify from network tab on the page
+ZENDESK_FORM_ID   = "360019681978"                 # FILL: verify — currently pulled from the article URL
+# endpoint shape: https://{ZENDESK_SUBDOMAIN}.zendesk.com/api/v2/requests.json
 # ──────────────────────────────────────────────────────────────────────────────
 
 AUTHED_USERS: set[int] = set()
@@ -103,92 +83,82 @@ def gen_key() -> str:
     return f"{h[0:4]}-{h[4:8]}-{h[8:13]}"
 
 
-# ─── PLAYWRIGHT HELPERS ───────────────────────────────────────────────────────
+# ─── ZENDESK REQUEST HELPER ───────────────────────────────────────────────────
 
-async def get_chat_frame(page):
-    keywords = [
-        "zendesk", "zopim", "chat", "widget", "livechat",
-        "ekr.zdassets", "static.zdassets", "v2.zopim",
-        "mcdonalds", "freshchat", "intercom", "tawk",
-    ]
-    print("[frames]")
-    for frame in page.frames:
-        print(f"  {frame.url}")
-        if any(k in frame.url.lower() for k in keywords):
-            return frame
-    frames = [
-        f for f in page.frames
-        if f.url not in ("", "about:blank") and f != page.main_frame
-    ]
-    if frames:
-        print(f"[fallback frame] {frames[0].url}")
-        return frames[0]
+def build_body(complaint: str, location: str, name: str, price: str, email: str) -> dict:
+    """
+    Zendesk /api/v2/requests.json payload.
+    requester.name + requester.email populate the ticket submitter.
+    custom_fields list maps field IDs to values — IDs below are placeholders.
+    FILL: open DevTools → Network → submit the real form once → copy the JSON body.
+    The field IDs will be 7–10 digit integers specific to this Zendesk instance.
+    """
+    yesterday = (datetime.now() - timedelta(days=1)).strftime("%d/%m/%Y")
+    hour      = random.randint(10, 20)
+    minute    = random.choice(["00", "15", "30", "45"])
+    visit_time = f"{hour:02d}:{minute}"
+
+    first, *rest = name.split()
+    last = " ".join(rest) if rest else first
+
+    return {
+        "request": {
+            "requester": {
+                "name":  name,
+                "email": email,
+            },
+            "subject": "Customer Complaint",
+            "comment": {
+                "body": (
+                    f"{complaint}\n\n"
+                    f"Location (postcode): {location}\n"
+                    f"Order value: {price}\n"
+                    f"Visit date: {yesterday} at {visit_time}\n"
+                    f"Order type: Instore — Front Counter"
+                )
+            },
+            "ticket_form_id": ZENDESK_FORM_ID,
+            "custom_fields": [
+                # FILL: replace 0000000 with real field IDs from DevTools
+                {"id": 0000001, "value": location},
+                {"id": 0000002, "value": price},
+                {"id": 0000003, "value": yesterday},
+                {"id": 0000004, "value": visit_time},
+                {"id": 0000005, "value": "instore"},
+                {"id": 0000006, "value": "front_counter"},
+                {"id": 0000007, "value": first},
+                {"id": 0000008, "value": last},
+            ],
+        }
+    }
+
+
+def _get_csrf_token(session: requests.Session) -> str | None:
+    """
+    Pull the Zendesk CSRF token from the help-centre page.
+    Zendesk embeds it as <meta name="csrf-token" content="..."> or
+    sets it in a cookie named _zendesk_csrf_token.
+    Returns the token string or None if not found.
+    """
+    try:
+        r = session.get(
+            f"https://{ZENDESK_SUBDOMAIN}.zendesk.com/hc/en-gb",
+            headers={"User-Agent": UA},
+            timeout=15,
+        )
+        # cookie path (most common on modern Zendesk)
+        token = session.cookies.get("_zendesk_csrf_token")
+        if token:
+            return token
+        # meta-tag fallback
+        import re
+        m = re.search(r'<meta name="csrf-token"\s+content="([^"]+)"', r.text)
+        if m:
+            return m.group(1)
+    except Exception as e:
+        print(f"[csrf] {e}")
     return None
 
-async def dump_frame_text(frame: Frame):
-    try:
-        buttons = await frame.locator("button, [role='button'], [role='option']").all()
-        texts = []
-        for b in buttons:
-            t = (await b.inner_text()).strip()
-            if t:
-                texts.append(t)
-        print(f"[frame buttons] {texts}")
-        all_text = await frame.locator("*").all_inner_texts()
-        flat = [t.strip() for t in all_text if t.strip()][:40]
-        print(f"[frame text] {flat}")
-    except Exception as e:
-        print(f"[dump error] {e}")
-
-async def click_any(frame: Frame, *candidates: str, timeout: int = 15000):
-    for text in candidates:
-        try:
-            loc = frame.locator(f"text={text}")
-            await loc.first.wait_for(state="visible", timeout=3000)
-            await loc.first.click()
-            await asyncio.sleep(1.2)
-            print(f"[clicked] '{text}'")
-            return text
-        except Exception:
-            continue
-    await dump_frame_text(frame)
-    raise Exception(f"None of {candidates} found in frame")
-
-async def type_input(frame: Frame, value: str, timeout: int = 10000):
-    await frame.wait_for_selector("textarea, input[type='text']", timeout=timeout)
-    box = frame.locator("textarea, input[type='text']").last
-    await box.click()
-    await box.fill(value)
-    await asyncio.sleep(0.4)
-    await box.press("Enter")
-    await asyncio.sleep(1.2)
-
-async def select_yesterday(frame: Frame):
-    await click_any(frame, "Select", "Choose date", "Pick a date", "Date")
-    await asyncio.sleep(1)
-    yesterday = datetime.now() - timedelta(days=1)
-    try:
-        date_input = frame.locator("input[type='date']").first
-        await date_input.fill(yesterday.strftime("%Y-%m-%d"))
-        await asyncio.sleep(0.5)
-        for label in ["OK", "Confirm", "Done", "Apply"]:
-            try:
-                await click_any(frame, label, timeout=3000)
-                break
-            except Exception:
-                continue
-    except Exception:
-        await type_input(frame, yesterday.strftime("%d/%m/%Y"))
-    hour   = random.randint(10, 20)
-    minute = random.choice(["00", "15", "30", "45"])
-    try:
-        await frame.locator("input[type='time']").first.fill(f"{hour:02d}:{minute}")
-    except Exception:
-        pass
-    await asyncio.sleep(1)
-
-
-# ─── COMPLAINT RUNNER ─────────────────────────────────────────────────────────
 
 async def run_complaint(email: str) -> str:
     complaint = random.choice(COMPLAINTS)
@@ -196,89 +166,61 @@ async def run_complaint(email: str) -> str:
     name      = random.choice(FAKE_NAMES)
     price     = random.choice(ORDER_PRICES)
 
+    loop = asyncio.get_event_loop()
+    result = await loop.run_in_executor(None, _submit_complaint,
+                                        email, complaint, location, name, price)
+    return result
+
+
+def _submit_complaint(
+    email: str,
+    complaint: str,
+    location: str,
+    name: str,
+    price: str,
+) -> str:
+    """
+    Synchronous worker — runs in a thread via run_in_executor.
+    1. Opens a session to pick up cookies + CSRF token.
+    2. POSTs to the Zendesk requests endpoint.
+    """
+    session = requests.Session()
+    session.headers.update({
+        "User-Agent":   UA,
+        "Accept":       "application/json",
+        "Content-Type": "application/json",
+        "Referer":      f"https://{ZENDESK_SUBDOMAIN}.zendesk.com/hc/en-gb",
+        "Origin":       f"https://{ZENDESK_SUBDOMAIN}.zendesk.com",
+    })
+
+    csrf = _get_csrf_token(session)
+    if csrf:
+        session.headers["X-CSRF-Token"] = csrf
+
+    payload = build_body(complaint, location, name, price, email)
+    endpoint = f"https://{ZENDESK_SUBDOMAIN}.zendesk.com/api/v2/requests.json"
+
     try:
-        async with async_playwright() as p:
-            browser = await p.chromium.launch(headless=True)
-            context = await browser.new_context(user_agent=UA)
-            page    = await context.new_page()
-
-            await page.goto(URL, wait_until="domcontentloaded", timeout=60000)
-            await asyncio.sleep(5)
-
-            try:
-                await page.evaluate("""() => {
-                    if (window.$zopim) window.$zopim.livechat.window.show();
-                    if (window.zE) {
-                        try { zE('webWidget', 'open'); } catch(e) {}
-                        try { zE('messenger', 'open'); } catch(e) {}
-                    }
-                }""")
-            except Exception:
-                pass
-            await asyncio.sleep(3)
-
-            chat = None
-            for attempt in range(10):
-                chat = await get_chat_frame(page)
-                if chat:
-                    print(f"[chat found] attempt {attempt + 1}: {chat.url}")
-                    break
-                await asyncio.sleep(2)
-
-            if not chat:
-                try:
-                    snippet = await page.content()
-                    print("[page html snippet]", snippet[:2000])
-                except Exception:
-                    pass
-                await browser.close()
-                return "❌ Chat frame not found — check Railway logs."
-
-            await dump_frame_text(chat)
-
-            await click_any(chat,
-                "My Order", "Order", "I have a complaint about my order",
-                "Food & Drink", "Food", "Complaint"
-            )
-            await click_any(chat, "Yes", "I have a receipt", "Receipt")
-            await type_input(chat, complaint)
-            await click_any(chat,
-                "Don't have", "I don't have one", "No receipt",
-                "Don't have receipt", "Skip"
-            )
-            await click_any(chat, "No", "No order number", "I don't have it")
-            await type_input(chat, location)
-
-            await asyncio.sleep(2)
-            try:
-                await chat.locator("button, [role='button']").nth(0).click()
-                await asyncio.sleep(1.2)
-            except Exception:
-                pass
-
-            await click_any(chat, "Instore", "In store", "In-store", "Restaurant")
-            await click_any(chat,
-                "Front Counter", "Counter", "Till", "Walk in", "Walk-in"
-            )
-            await type_input(chat, price)
-            await select_yesterday(chat)
-            await type_input(chat, name)
-            await type_input(chat, email)
-
-            await asyncio.sleep(3)
-            await browser.close()
-
+        r = session.post(endpoint, json=payload, timeout=30)
+        r.raise_for_status()
+        data     = r.json()
+        req_id   = data.get("request", {}).get("id", "unknown")
+        req_url  = data.get("request", {}).get("url", "")
+        yesterday = (datetime.now() - timedelta(days=1)).strftime("%d/%m/%Y")
         return (
             f"✅ **Complaint submitted!**\n"
             f"```\n"
+            f"Ticket   : #{req_id}\n"
             f"Name     : {name}\n"
             f"Location : {location}\n"
             f"Price    : {price}\n"
             f"Email    : {email}\n"
+            f"Date     : {yesterday}\n"
             f"Complaint: {complaint[:80]}...\n"
             f"```"
         )
-
+    except requests.HTTPError as e:
+        return f"❌ HTTP {e.response.status_code}: `{e.response.text[:300]}`"
     except Exception as e:
         return f"❌ Run failed: `{e}`"
 
@@ -317,7 +259,7 @@ class EmailModal(discord.ui.Modal, title="McDonald's Complaint"):
     async def on_submit(self, interaction: discord.Interaction):
         await interaction.response.send_message(
             f"🍟 Firing complaint to McDonald's — replies go to `{self.email.value}`\n"
-            f"Hang tight, 30–60 seconds...",
+            f"Hang tight, 5–10 seconds...",
             ephemeral=True,
         )
         result = await run_complaint(self.email.value)
