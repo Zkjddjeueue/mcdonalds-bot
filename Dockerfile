@@ -1,6 +1,5 @@
 FROM python:3.11-slim
 
-# Install system deps for Playwright's Chromium
 RUN apt-get update && apt-get install -y \
     wget curl gnupg ca-certificates \
     libglib2.0-0 libnss3 libnspr4 libdbus-1-3 \
@@ -15,8 +14,8 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-# Install Playwright + Chromium browser
-RUN playwright install chromium
+# install-deps handles all missing system libs Railway strips
+RUN playwright install --with-deps chromium
 
 COPY . .
 
