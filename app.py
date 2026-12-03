@@ -17,7 +17,9 @@ OWNER_ID       = int(os.getenv("OWNER_ID", "1213584764158615674"))
 KEY_FILE       = "keys.txt"
 
 # McDonald's UK Zendesk subdomain — confirmed from their chat widget stack
-ZENDESK_DOMAIN = "mcdonaldsuk.zendesk.com"
+
+ZENDESK_DOMAIN = "mcdonalds-uk.zendesk.com"
+
 REQUESTS_URL   = f"https://{ZENDESK_DOMAIN}/api/v2/requests.json"
 # ──────────────────────────────────────────────────────────────────────────────
 
