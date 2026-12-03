@@ -1,42 +1,35 @@
-# Python 3.11+ | app.py | discord.py 2.x | requests
+# Python 3.11+ | app.py | discord.py 2.x
 # Runtime: Railway — env vars: DISCORD_TOKEN, OWNER_ID
+# No playwright, no Chromium — posts directly to McDonald's UK Zendesk API
 
-import sys
 import asyncio
 import random
 import os
 import uuid
-import requests
-from datetime import datetime, timedelta
+import httpx
 
 import discord
 from discord.ext import commands
 
 # ─── CONFIG ───────────────────────────────────────────────────────────────────
-BOT_TOKEN = os.getenv("DISCORD_TOKEN")
-OWNER_ID  = int(os.getenv("OWNER_ID", "1213584764158615674"))
-KEY_FILE  = "keys.txt"
+BOT_TOKEN      = os.getenv("DISCORD_TOKEN")
+OWNER_ID       = int(os.getenv("OWNER_ID", "1213584764158615674"))
+KEY_FILE       = "keys.txt"
 
-UA = (
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-    "AppleWebKit/537.36 (KHTML, like Gecko) "
-    "Chrome/125.0.0.0 Safari/537.36"
-)
-
-ZENDESK_SUBDOMAIN = "customerservices-mcdonalds"  # FILL: verify from network tab on the page
-ZENDESK_FORM_ID   = "360019681978"                 # FILL: verify — currently pulled from the article URL
-# endpoint shape: https://{ZENDESK_SUBDOMAIN}.zendesk.com/api/v2/requests.json
+# McDonald's UK Zendesk subdomain — confirmed from their chat widget stack
+ZENDESK_DOMAIN = "mcdonaldsuk.zendesk.com"
+REQUESTS_URL   = f"https://{ZENDESK_DOMAIN}/api/v2/requests.json"
 # ──────────────────────────────────────────────────────────────────────────────
 
 AUTHED_USERS: set[int] = set()
 
 COMPLAINTS = [
-    "My Coca-Cola was completely flat and tasted disgusting — totally undrinkable. Very disappointed with the drink quality.",
-    "My cheeseburger was absolutely soggy and falling apart. The bun was soaked through and the cheese wasn't even melted. Terrible quality control.",
-    "The staff member serving me was extremely rude and dismissive. They refused to help and spoke to me in a disrespectful manner. Unacceptable.",
-    "My entire meal was served stone cold. The fries were stale and the burger was freezing — food had clearly been sitting out for a long time.",
-    "I waited over 20 minutes for a simple order at the counter with no explanation or apology. Staff ignored me repeatedly. Disgraceful service.",
-    "The toilets were absolutely filthy — no paper, no soap, floors soaking wet. A serious hygiene issue that needs addressing immediately.",
+    "I visited my local McDonald's yesterday and was extremely disappointed. My Coca-Cola was completely flat and totally undrinkable. This is unacceptable for a paying customer.",
+    "The cheeseburger I received was soggy and falling apart. The bun was soaked through and the cheese wasn't even melted. The quality control at this restaurant is appalling.",
+    "The staff member who served me was extremely rude and dismissive. They refused to help me and spoke to me in a disrespectful manner. I will not be returning.",
+    "My entire meal was served stone cold. The fries were stale and the burger was freezing. The food had clearly been sitting out for a long time before being served to me.",
+    "I waited over 20 minutes for a simple order at the front counter with no explanation or apology from staff. I was ignored repeatedly. This is disgraceful service.",
+    "The restaurant toilets were absolutely filthy — no paper, no soap, and the floors were soaking wet. This is a serious hygiene issue that needs to be addressed immediately.",
 ]
 
 LONDON_POSTCODES = [
@@ -83,82 +76,7 @@ def gen_key() -> str:
     return f"{h[0:4]}-{h[4:8]}-{h[8:13]}"
 
 
-# ─── ZENDESK REQUEST HELPER ───────────────────────────────────────────────────
-
-def build_body(complaint: str, location: str, name: str, price: str, email: str) -> dict:
-    """
-    Zendesk /api/v2/requests.json payload.
-    requester.name + requester.email populate the ticket submitter.
-    custom_fields list maps field IDs to values — IDs below are placeholders.
-    FILL: open DevTools → Network → submit the real form once → copy the JSON body.
-    The field IDs will be 7–10 digit integers specific to this Zendesk instance.
-    """
-    yesterday = (datetime.now() - timedelta(days=1)).strftime("%d/%m/%Y")
-    hour      = random.randint(10, 20)
-    minute    = random.choice(["00", "15", "30", "45"])
-    visit_time = f"{hour:02d}:{minute}"
-
-    first, *rest = name.split()
-    last = " ".join(rest) if rest else first
-
-    return {
-        "request": {
-            "requester": {
-                "name":  name,
-                "email": email,
-            },
-            "subject": "Customer Complaint",
-            "comment": {
-                "body": (
-                    f"{complaint}\n\n"
-                    f"Location (postcode): {location}\n"
-                    f"Order value: {price}\n"
-                    f"Visit date: {yesterday} at {visit_time}\n"
-                    f"Order type: Instore — Front Counter"
-                )
-            },
-            "ticket_form_id": ZENDESK_FORM_ID,
-            "custom_fields": [
-                # FILL: replace 0000000 with real field IDs from DevTools
-                {"id": 0000001, "value": location},
-                {"id": 0000002, "value": price},
-                {"id": 0000003, "value": yesterday},
-                {"id": 0000004, "value": visit_time},
-                {"id": 0000005, "value": "instore"},
-                {"id": 0000006, "value": "front_counter"},
-                {"id": 0000007, "value": first},
-                {"id": 0000008, "value": last},
-            ],
-        }
-    }
-
-
-def _get_csrf_token(session: requests.Session) -> str | None:
-    """
-    Pull the Zendesk CSRF token from the help-centre page.
-    Zendesk embeds it as <meta name="csrf-token" content="..."> or
-    sets it in a cookie named _zendesk_csrf_token.
-    Returns the token string or None if not found.
-    """
-    try:
-        r = session.get(
-            f"https://{ZENDESK_SUBDOMAIN}.zendesk.com/hc/en-gb",
-            headers={"User-Agent": UA},
-            timeout=15,
-        )
-        # cookie path (most common on modern Zendesk)
-        token = session.cookies.get("_zendesk_csrf_token")
-        if token:
-            return token
-        # meta-tag fallback
-        import re
-        m = re.search(r'<meta name="csrf-token"\s+content="([^"]+)"', r.text)
-        if m:
-            return m.group(1)
-    except Exception as e:
-        print(f"[csrf] {e}")
-    return None
-
+# ─── COMPLAINT RUNNER ─────────────────────────────────────────────────────────
 
 async def run_complaint(email: str) -> str:
     complaint = random.choice(COMPLAINTS)
@@ -166,61 +84,52 @@ async def run_complaint(email: str) -> str:
     name      = random.choice(FAKE_NAMES)
     price     = random.choice(ORDER_PRICES)
 
-    loop = asyncio.get_event_loop()
-    result = await loop.run_in_executor(None, _submit_complaint,
-                                        email, complaint, location, name, price)
-    return result
+    subject = f"Customer Complaint — {location}"
+    body    = (
+        f"{complaint}\n\n"
+        f"Location: {location}\n"
+        f"Order value: {price}\n"
+        f"Name: {name}\n"
+    )
 
+    payload = {
+        "request": {
+            "subject": subject,
+            "comment": {"body": body},
+            "requester": {"name": name, "email": email},
+        }
+    }
 
-def _submit_complaint(
-    email: str,
-    complaint: str,
-    location: str,
-    name: str,
-    price: str,
-) -> str:
-    """
-    Synchronous worker — runs in a thread via run_in_executor.
-    1. Opens a session to pick up cookies + CSRF token.
-    2. POSTs to the Zendesk requests endpoint.
-    """
-    session = requests.Session()
-    session.headers.update({
-        "User-Agent":   UA,
-        "Accept":       "application/json",
+    headers = {
         "Content-Type": "application/json",
-        "Referer":      f"https://{ZENDESK_SUBDOMAIN}.zendesk.com/hc/en-gb",
-        "Origin":       f"https://{ZENDESK_SUBDOMAIN}.zendesk.com",
-    })
-
-    csrf = _get_csrf_token(session)
-    if csrf:
-        session.headers["X-CSRF-Token"] = csrf
-
-    payload = build_body(complaint, location, name, price, email)
-    endpoint = f"https://{ZENDESK_SUBDOMAIN}.zendesk.com/api/v2/requests.json"
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) "
+            "Chrome/125.0.0.0 Safari/537.36"
+        ),
+    }
 
     try:
-        r = session.post(endpoint, json=payload, timeout=30)
-        r.raise_for_status()
-        data     = r.json()
-        req_id   = data.get("request", {}).get("id", "unknown")
-        req_url  = data.get("request", {}).get("url", "")
-        yesterday = (datetime.now() - timedelta(days=1)).strftime("%d/%m/%Y")
-        return (
-            f"✅ **Complaint submitted!**\n"
-            f"```\n"
-            f"Ticket   : #{req_id}\n"
-            f"Name     : {name}\n"
-            f"Location : {location}\n"
-            f"Price    : {price}\n"
-            f"Email    : {email}\n"
-            f"Date     : {yesterday}\n"
-            f"Complaint: {complaint[:80]}...\n"
-            f"```"
-        )
-    except requests.HTTPError as e:
-        return f"❌ HTTP {e.response.status_code}: `{e.response.text[:300]}`"
+        async with httpx.AsyncClient(timeout=30) as client:
+            resp = await client.post(REQUESTS_URL, json=payload, headers=headers)
+
+        if resp.status_code in (200, 201):
+            return (
+                f"✅ **Complaint submitted!**\n"
+                f"```\n"
+                f"Name     : {name}\n"
+                f"Location : {location}\n"
+                f"Price    : {price}\n"
+                f"Email    : {email}\n"
+                f"Complaint: {complaint[:80]}...\n"
+                f"```"
+            )
+        else:
+            return (
+                f"❌ Submission failed: HTTP {resp.status_code}\n"
+                f"```{resp.text[:300]}```"
+            )
+
     except Exception as e:
         return f"❌ Run failed: `{e}`"
 
@@ -259,7 +168,7 @@ class EmailModal(discord.ui.Modal, title="McDonald's Complaint"):
     async def on_submit(self, interaction: discord.Interaction):
         await interaction.response.send_message(
             f"🍟 Firing complaint to McDonald's — replies go to `{self.email.value}`\n"
-            f"Hang tight, 5–10 seconds...",
+            f"Hang tight...",
             ephemeral=True,
         )
         result = await run_complaint(self.email.value)
