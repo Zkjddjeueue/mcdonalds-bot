@@ -10,12 +10,18 @@ import httpx
 import discord
 from discord.ext import commands
 
-BOT_TOKEN      = os.getenv("DISCORD_TOKEN")
-OWNER_ID       = int(os.getenv("OWNER_ID", "1213584764158615674"))
-KEY_FILE       = "keys.txt"
+BOT_TOKEN = os.getenv("DISCORD_TOKEN")
+OWNER_ID  = int(os.getenv("OWNER_ID", "1213584764158615674"))
+KEY_FILE  = "keys.txt"
 
-ZENDESK_DOMAIN = "mcdonalds-uk.zendesk.com"
-REQUESTS_URL   = f"https://{ZENDESK_DOMAIN}/api/v2/requests.json"
+# Try these in order until one accepts a POST
+ZENDESK_CANDIDATES = [
+    "ventrica.zendesk.com",
+    "mcdonaldsuk.zendesk.com",
+    "mcdonalds-uk.zendesk.com",
+    "mcdonalds.zendesk.com",
+]
+REQUESTS_URL: str = ""  # resolved at startup
 
 AUTHED_USERS: set[int] = set()
 
@@ -45,6 +51,15 @@ ORDER_PRICES = [
     "£8.99", "£9.45", "£2.99", "£11.49", "£6.20",
 ]
 
+HEADERS = {
+    "Content-Type": "application/json",
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) "
+        "Chrome/125.0.0.0 Safari/537.36"
+    ),
+}
+
 # ─── KEY STORE ────────────────────────────────────────────────────────────────
 
 def load_keys() -> list[str]:
@@ -70,42 +85,65 @@ def gen_key() -> str:
     h = uuid.uuid4().hex.upper()
     return f"{h[0:4]}-{h[4:8]}-{h[8:13]}"
 
+# ─── ENDPOINT PROBE ───────────────────────────────────────────────────────────
+
+async def probe_endpoint() -> str:
+    """Try each candidate domain, return first that gives 200/201/401/422 (exists)."""
+    test_payload = {
+        "request": {
+            "subject": "test",
+            "comment": {"body": "test"},
+            "requester": {"name": "test", "email": "test@test.com"},
+        }
+    }
+    async with httpx.AsyncClient(timeout=10) as client:
+        for domain in ZENDESK_CANDIDATES:
+            url = f"https://{domain}/api/v2/requests.json"
+            try:
+                r = await client.post(url, json=test_payload, headers=HEADERS)
+                # 200/201 = accepted, 401 = auth needed but exists,
+                # 422 = validation but endpoint real — all mean domain is live
+                if r.status_code in (200, 201, 401, 422):
+                    print(f"[+] endpoint resolved: {url} ({r.status_code})")
+                    return url
+                print(f"[-] {domain} → {r.status_code}")
+            except Exception as e:
+                print(f"[-] {domain} → {e}")
+    # fallback — will return 404 but won't crash
+    fallback = f"https://{ZENDESK_CANDIDATES[0]}/api/v2/requests.json"
+    print(f"[!] no live endpoint found, falling back to {fallback}")
+    return fallback
+
 # ─── COMPLAINT ────────────────────────────────────────────────────────────────
 
 async def run_complaint(email: str) -> str:
+    global REQUESTS_URL
+    if not REQUESTS_URL:
+        return "❌ Endpoint not resolved yet — try again in 10 seconds."
+
     complaint = random.choice(COMPLAINTS)
     location  = random.choice(LONDON_POSTCODES)
     name      = random.choice(FAKE_NAMES)
     price     = random.choice(ORDER_PRICES)
 
-    subject = f"Customer Complaint — {location}"
-    body    = (
-        f"{complaint}\n\n"
-        f"Location: {location}\n"
-        f"Order value: {price}\n"
-        f"Name: {name}\n"
-    )
-
     payload = {
         "request": {
-            "subject": subject,
-            "comment": {"body": body},
+            "subject": f"Customer Complaint — {location}",
+            "comment": {
+                "body": (
+                    f"{complaint}\n\n"
+                    f"Location: {location}\n"
+                    f"Order value: {price}\n"
+                    f"Name: {name}\n"
+                )
+            },
             "requester": {"name": name, "email": email},
         }
     }
 
-    headers = {
-        "Content-Type": "application/json",
-        "User-Agent": (
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-            "AppleWebKit/537.36 (KHTML, like Gecko) "
-            "Chrome/125.0.0.0 Safari/537.36"
-        ),
-    }
-
     try:
         async with httpx.AsyncClient(timeout=30) as client:
-            resp = await client.post(REQUESTS_URL, json=payload, headers=headers)
+            resp = await client.post(REQUESTS_URL, json=payload, headers=HEADERS)
 
         if resp.status_code in (200, 201):
             return (
@@ -160,8 +198,7 @@ class EmailModal(discord.ui.Modal, title="McDonald's Complaint"):
 
     async def on_submit(self, interaction: discord.Interaction):
         await interaction.response.send_message(
-            f"🍟 Firing complaint to McDonald's — replies go to `{self.email.value}`\n"
-            f"Hang tight...",
+            f"🍟 Firing complaint — replies go to `{self.email.value}`\nHang tight...",
             ephemeral=True,
         )
         result = await run_complaint(self.email.value)
@@ -169,10 +206,7 @@ class EmailModal(discord.ui.Modal, title="McDonald's Complaint"):
         try:
             await interaction.user.send(f"McDonald's complaint receipt:\n{result}")
         except discord.Forbidden:
-            await interaction.followup.send(
-                "⚠️ DMs closed — enable DMs to receive your receipt.",
-                ephemeral=True,
-            )
+            pass
 
 # ─── PANEL ────────────────────────────────────────────────────────────────────
 
@@ -187,9 +221,7 @@ class PanelView(discord.ui.View):
     @discord.ui.button(label="Send Complaint", style=discord.ButtonStyle.green, emoji="📧", custom_id="panel:complain")
     async def send_complaint(self, interaction: discord.Interaction, button: discord.ui.Button):
         if interaction.user.id not in AUTHED_USERS:
-            await interaction.response.send_message(
-                "🔑 Redeem a key first.", ephemeral=True
-            )
+            await interaction.response.send_message("🔑 Redeem a key first.", ephemeral=True)
             return
         await interaction.response.send_modal(EmailModal())
 
@@ -201,8 +233,7 @@ class PanelView(discord.ui.View):
         key = gen_key()
         save_key(key)
         await interaction.response.send_message(
-            f"✅ **Key generated:**\n`{key}`\n\nOne-use. Send to your client.",
-            ephemeral=True,
+            f"✅ **Key generated:**\n`{key}`\n\nOne-use.", ephemeral=True
         )
 
 # ─── BOT ──────────────────────────────────────────────────────────────────────
@@ -212,9 +243,11 @@ bot = commands.Bot(command_prefix="!", intents=intents)
 
 @bot.event
 async def on_ready():
+    global REQUESTS_URL
     bot.add_view(PanelView())
     await bot.tree.sync()
-    print(f"[+] {bot.user} ready")
+    REQUESTS_URL = await probe_endpoint()
+    print(f"[+] {bot.user} ready — endpoint: {REQUESTS_URL}")
 
 @bot.tree.command(name="panel", description="Spawn the McDonald's complaint panel")
 async def panel(interaction: discord.Interaction):
@@ -224,7 +257,7 @@ async def panel(interaction: discord.Interaction):
             "🔑 **Redeem Key** — activate your access\n"
             "📧 **Send Complaint** — fire a complaint to McDonald's UK\n\n"
             "━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
-            "*Admin buttons below are visible to all — only the admin can use them.*\n\n"
+            "*Admin buttons below — only the owner can use them.*\n\n"
             "**McDonald's UK Complaint Bot**"
         ),
         color=discord.Color.dark_gold(),
