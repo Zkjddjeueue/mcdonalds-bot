@@ -1,6 +1,6 @@
 # main.py
 # Python 3.11+ | discord.py 2.x | playwright
-# pip install discord.py playwright && playwright install chromium
+# requirements.txt: discord.py playwright
 
 import asyncio
 import random
@@ -14,7 +14,7 @@ import uuid
 
 # ─── CONFIG ───────────────────────────────────────────────────────────────────
 BOT_TOKEN = os.getenv("DISCORD_TOKEN")
-OWNER_ID  = 1213584764158615674
+OWNER_ID  = int(os.getenv("OWNER_ID", "1213584764158615674"))
 KEY_FILE  = "keys.txt"
 # ──────────────────────────────────────────────────────────────────────────────
 
@@ -123,7 +123,19 @@ async def run_complaint(email: str) -> str:
 
     try:
         async with async_playwright() as p:
-            browser = await p.chromium.launch(headless=True)
+            browser = await p.chromium.launch(
+                headless=True,
+                args=[
+                    "--no-sandbox",
+                    "--disable-dev-shm-usage",
+                    "--disable-gpu",
+                    "--single-process",
+                    "--no-zygote",
+                    "--disable-setuid-sandbox",
+                    "--disable-accelerated-2d-canvas",
+                    "--disable-web-security",
+                ],
+            )
             context = await browser.new_context(
                 permissions=[],
                 geolocation=None,
@@ -135,15 +147,10 @@ async def run_complaint(email: str) -> str:
                 ),
             )
             page = await context.new_page()
-
-            # block location dialogs at browser level
-            await context.grant_permissions([])
+            page.on("dialog", lambda dialog: asyncio.ensure_future(dialog.dismiss()))
 
             await page.goto(URL, wait_until="networkidle")
             await asyncio.sleep(3)
-
-            # dismiss any dialog that fires
-            page.on("dialog", lambda dialog: asyncio.ensure_future(dialog.dismiss()))
 
             try:
                 await page.evaluate(
@@ -283,5 +290,8 @@ async def panel(interaction: discord.Interaction):
         color=discord.Color.dark_gold(),
     )
     await interaction.response.send_message(embed=embed, view=PanelView())
+
+if not BOT_TOKEN:
+    raise RuntimeError("DISCORD_TOKEN env var not set.")
 
 bot.run(BOT_TOKEN)
