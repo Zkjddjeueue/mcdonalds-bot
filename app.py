@@ -14,7 +14,7 @@ BOT_TOKEN      = os.getenv("DISCORD_TOKEN")
 OWNER_ID       = int(os.getenv("OWNER_ID", "1213584764158615674"))
 KEY_FILE       = "keys.txt"
 
-ZENDESK_DOMAIN = "mcdonaldsuk.zendesk.com"
+ZENDESK_DOMAIN = "mcdonalds-uk.zendesk.com"
 REQUESTS_URL   = f"https://{ZENDESK_DOMAIN}/api/v2/requests.json"
 
 AUTHED_USERS: set[int] = set()
